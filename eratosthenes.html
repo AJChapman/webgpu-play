@@ -1,0 +1,224 @@
+<!doctype html>
+
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>Sieve of Eratosthenes on GPU</title>
+  </head>
+  <body>
+      <script type="module">
+        if (!navigator.gpu) {
+          throw new Error("WebGPU not supported on this browser.");
+        }
+        const adapter = await navigator.gpu.requestAdapter();
+        if (!adapter) {
+          throw new Error("No appropriate GPUAdapter found.");
+        }
+        const device = await adapter.requestDevice();
+
+        const WORKGROUP_SIZE = 64;
+
+        // The number to find all primes up to
+        const N = 1000000;
+        const sqrtN = Math.floor(Math.sqrt(N));
+
+        const PRIME = 1;
+        const NOT_PRIME = 0;
+
+        const primeStatusArray = new Uint32Array(N + 1); // Make each number its own index, which means 0 is in the array as well
+        primeStatusArray.fill(PRIME);
+        primeStatusArray[0] = NOT_PRIME;
+        primeStatusArray[1] = NOT_PRIME;
+
+        const primeStatusStorage = device.createBuffer({
+          label: "Prime status",
+          size: primeStatusArray.byteLength,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        });
+
+        // Initialise Prime status buffer
+        device.queue.writeBuffer(primeStatusStorage, 0, primeStatusArray);
+
+        const primeStatusOut = device.createBuffer({
+          label: "Prime status out",
+          size: primeStatusArray.byteLength,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+
+        const pBuffer = device.createBuffer({
+          label: "p uniform",
+          size: 4,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+
+        const nextPBuffer = device.createBuffer({
+          label: "next P buffer",
+          size: 4,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        });
+
+        const nextPOutBuffer = device.createBuffer({
+          size: 4,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+
+        const bindGroupLayout = device.createBindGroupLayout({
+          label: "Sieve bind group layout",
+          entries: [{
+            binding: 0,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { type: "storage" } // Prime status buffer
+          }, {
+            binding: 1,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { } // p value uniform
+          }, {
+            binding: 2,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { type: "storage" } // next p value
+          }]
+        });
+
+        const bindGroup = device.createBindGroup({
+          label: "Sieve bind group",
+          layout: bindGroupLayout,
+          entries: [{
+            binding: 0,
+            resource: { buffer: primeStatusStorage }
+          }, {
+            binding: 1,
+            resource: { buffer: pBuffer }
+          }, {
+            binding: 2,
+            resource: { buffer: nextPBuffer }
+          }],
+        });
+        
+        const sieveOfEratosthenesModule = device.createShaderModule({
+          label: "Sieve of Eratosthenes shader",
+          code: `
+            @group(0) @binding(0) var<storage, read_write> primeStatus: array<u32>;
+            @group(0) @binding(1) var<uniform> p: u32;
+            @group(0) @binding(2) var<storage, read_write> nextP: atomic<u32>;
+
+            @compute
+            @workgroup_size(${WORKGROUP_SIZE})
+            fn sieveMain(@builtin(global_invocation_id) id: vec3u) {
+              let m = 2 + (id.x + id.y * ${WORKGROUP_SIZE});
+              primeStatus[m * p] = ${NOT_PRIME};
+            }
+
+            @compute
+            @workgroup_size(${WORKGROUP_SIZE})
+            fn findNextP(@builtin(global_invocation_id) id: vec3u) {
+              let n = p + (id.x + id.y * ${WORKGROUP_SIZE});
+              if primeStatus[n] == ${PRIME} {
+                atomicMin(&nextP, n);
+              }
+            }
+          `
+        });
+
+        const pipelineLayout = device.createPipelineLayout({
+          label: "Sieve pipeline layout",
+          bindGroupLayouts: [ bindGroupLayout ]
+        });
+
+        const sievePipeline = device.createComputePipeline({
+          label: "Sieve pipeline",
+          layout: pipelineLayout,
+          compute: {
+            module: sieveOfEratosthenesModule,
+            entryPoint: "sieveMain"
+          }
+        });
+
+        const nextPPipeline = device.createComputePipeline({
+          label: "Next P pipeline",
+          layout: pipelineLayout,
+          compute: {
+            module: sieveOfEratosthenesModule,
+            entryPoint: "findNextP"
+          }
+        });
+
+        function setP(p) {
+          const pArray = new Uint32Array([p]);
+          device.queue.writeBuffer(pBuffer, 0, pArray);
+        }
+
+        async function findNextPrime(p) {
+          setP(p + 1);
+
+          // Set nextP to a higher value than it might be, so when nextP uses atomicMin it will only reduce it
+          const nextPArray = new Uint32Array([N]);
+          device.queue.writeBuffer(nextPBuffer, 0, nextPArray);
+
+          const encoder = device.createCommandEncoder();
+          const computePass = encoder.beginComputePass();
+          computePass.setPipeline(nextPPipeline);
+          computePass.setBindGroup(0, bindGroup);
+          const workgroupCount = Math.ceil((N - p) / WORKGROUP_SIZE);
+          computePass.dispatchWorkgroups(workgroupCount);
+          computePass.end();
+
+          encoder.copyBufferToBuffer(nextPBuffer, nextPOutBuffer);
+
+          device.queue.submit([encoder.finish()]);
+
+          await nextPOutBuffer.mapAsync(GPUMapMode.READ);
+          const arrayBuffer = nextPOutBuffer.getMappedRange();
+          const nextPA = new Uint32Array(arrayBuffer);
+          const nextP = nextPA[0];
+
+          nextPOutBuffer.unmap();
+
+          //console.log(`nextP: ${nextP}`);
+          return nextP;
+        }
+
+        async function sift() {
+          // Loop through all primes up to sqrt(N) to mark all multiples of these as composite numbers
+          for (let p = 2; p <= sqrtN; p = await findNextPrime(p)) {
+            //console.log(`p: ${p}`);
+            // Set p for the shaders
+            setP(p);
+
+            const encoder = device.createCommandEncoder();
+            const computePass = encoder.beginComputePass();
+            computePass.setPipeline(sievePipeline);
+            computePass.setBindGroup(0, bindGroup);
+
+            // For this p, we want to call 'sieveMain' on each of 2..floor(N/p).
+            // So we will do this in a single pass of ceil(N/p) - 2 threads.
+            const workgroupCount = Math.ceil((Math.ceil(N / p) - 2) / WORKGROUP_SIZE);
+            computePass.dispatchWorkgroups(workgroupCount);
+            computePass.end();
+
+            device.queue.submit([encoder.finish()]);
+          }
+
+          const encoder = device.createCommandEncoder();
+          encoder.copyBufferToBuffer(primeStatusStorage, primeStatusOut);
+          device.queue.submit([encoder.finish()]);
+
+          // Print out the current prime status array
+          await primeStatusOut.mapAsync(GPUMapMode.READ);
+          const arrayBuffer = primeStatusOut.getMappedRange();
+          const primeStatus = new Uint32Array(arrayBuffer);
+          //console.log(primeStatus);
+          let primes = new Array();
+          for (let p = 0; p <= N; p++) {
+              if (primeStatus[p] == PRIME) {
+                primes.push(p);
+              }
+          }
+          primeStatusOut.unmap();
+          console.log(primes);
+        }
+
+        sift();
+      </script>
+  </body>
+</html>
+
